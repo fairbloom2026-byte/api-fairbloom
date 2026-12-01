@@ -1,15 +1,16 @@
+// backend/utils/transactionService.js
 const Transaction = require("../models/Transaction");
 const { getVwap } = require("./priceIndex");
 const { DEFAULT_WINDOW_DAYS } = require("./vwap");
+const { validatePrice } = require("./priceValidation");
+const { notify, notifyAdmins } = require("./notify");
 
 const dailyLimit = () => Number(process.env.MAX_DAILY_SUBMISSIONS) || 10;
-const deviationThreshold = () => Number(process.env.PRICE_DEVIATION_THRESHOLD_PERCENT) || 30;
 
 // "Same day" is judged in Philippine time, so the cap resets at midnight
 // in Manila even if the server runs in UTC.
 const dayKey = (date) => date.toLocaleDateString("en-CA", { timeZone: "Asia/Manila" });
 const isNewDay = (lastDate) => !lastDate || dayKey(lastDate) !== dayKey(new Date());
-const { notify, notifyAdmins } = require("./notify");
 
 /** Layer 2. True if the user may still submit today. Resets the counter on a new day (caller saves). */
 function checkDailyQuota(user) {
@@ -23,9 +24,19 @@ function consumeQuota(user) {
   user.lastSubmissionAt = new Date();
 }
 
+const REASON_TEXT = {
+  insufficient_data: "there are too few approved sales for this variety to judge the price",
+  outside_band: "the price is outside the normal range for this variety",
+  repeated_pair: "the same two accounts have traded this variety repeatedly in a short time",
+};
+
+const describeReasons = (reasons) => reasons.map((r) => REASON_TEXT[r] || r).join("; ");
+
 /**
- * Layer 3 + save. Compares the price to the rolling VWAP (same window the
- * public index uses); outliers are saved as "pending" and stay out of the index.
+ * Layer 3 + save. The price is checked with the adaptive validator
+ * (weighted median + MAD, cold-start rule, repeated-pair rule).
+ * Flagged deals are saved as "pending" and stay out of the index.
+ * The VWAP is still computed and returned as the published reference.
  */
 async function createTransaction({
   flowerVariety,
@@ -38,21 +49,14 @@ async function createTransaction({
   farmer = null,
   buyer = null,
 }) {
-  const row = await getVwap(flowerVariety, DEFAULT_WINDOW_DAYS);
-  const currentVWAP = row ? row.vwap : null;
-  const threshold = deviationThreshold();
+  const [vwapRow, check] = await Promise.all([
+    getVwap(flowerVariety, DEFAULT_WINDOW_DAYS),
+    validatePrice({ flowerVariety, price, farmer, buyer }),
+  ]);
+  const currentVWAP = vwapRow ? vwapRow.vwap : null;
 
-  let deviationPercent = null;
-  let flaggedForReview = false;
-  let status = "approved";
-
-  if (currentVWAP !== null) {
-    deviationPercent = Math.round((Math.abs(price - currentVWAP) / currentVWAP) * 10000) / 100;
-    if (deviationPercent > threshold) {
-      flaggedForReview = true;
-      status = "pending";
-    }
-  }
+  const flaggedForReview = check.flagged;
+  const status = flaggedForReview ? "pending" : "approved";
 
   const transaction = await Transaction.create({
     submittedBy,
@@ -64,16 +68,23 @@ async function createTransaction({
     deal,
     farmer,
     buyer,
-    deviationPercent,
+    deviationPercent: check.deviationPercent, // distance from the robust median
     flaggedForReview,
+    flagReason: check.reasons.join(",") || null, // add this field to the Transaction schema
     status,
   });
 
   if (flaggedForReview) {
+    const why = describeReasons(check.reasons);
+    const detail =
+      check.deviationPercent !== null
+        ? `${check.deviationPercent}% from the median (allowed ${check.band}%)`
+        : "no price reference yet";
+
     notifyAdmins({
       type: "transaction_flagged",
       title: "Transaction needs review",
-      body: `${flowerVariety} at ₱${price} is ${deviationPercent}% away from the current index`,
+      body: `${flowerVariety} at ₱${price}: ${why}. ${detail}.`,
       transaction: transaction._id,
     });
 
@@ -81,14 +92,23 @@ async function createTransaction({
     notify(parties, {
       type: "transaction_held",
       title: "Price under review",
-      body: `Your ${flowerVariety} sale was held for admin review because the price is far from the current index.`,
+      body: `Your ${flowerVariety} sale was held for admin review before it counts toward the price index.`,
       transaction: transaction._id,
     });
   }
 
   return {
     transaction,
-    priceCheck: { currentVWAP, deviationPercent, threshold, flagged: flaggedForReview },
+    priceCheck: {
+      currentVWAP,
+      deviationPercent: check.deviationPercent,
+      threshold: check.band, // now the adaptive band, not a fixed number
+      flagged: flaggedForReview,
+      reasons: check.reasons,
+      median: check.median,
+      sampleSize: check.sampleSize,
+      season: check.season,
+    },
   };
 }
 
