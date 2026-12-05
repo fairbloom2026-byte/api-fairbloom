@@ -13,6 +13,17 @@ const LOCATIONS = [
 ];
 
 // Normalizes to the canonical spelling, then requires it to be on the list.
+// Land size from the Farmer ID, in m². 1,000,000 m² = 100 hectares; raise it if you need to.
+const MAX_FARM_AREA_SQM = 1000000;
+// `chain` lets a caller add .if()/.optional() first; those must come before the checks.
+const farmAreaField = (chain = body("farmArea")) =>
+  chain
+    .isFloat({ gt: 0, max: MAX_FARM_AREA_SQM })
+    .withMessage(
+      `Farm area must be the land size on your Farmer ID in square metres (more than 0, up to ${MAX_FARM_AREA_SQM.toLocaleString("en-US")}). 1 hectare = 10,000 m².`
+    )
+    .toFloat();
+
 const varietyField = () =>
   body("flowerVariety")
     .customSanitizer(canonicalVariety)
@@ -29,6 +40,7 @@ const registerValidation = [
     .if(body("role").equals("farmer"))
     .isIn(["Beckel", "Bahong", "Ambiong", "Bineng", "Tublay", "Sablan"])
     .withMessage("A valid farm location is required for farmer accounts"),
+  farmAreaField(body("farmArea").if(body("role").equals("farmer"))),
 
   body("buyerCategory")
     .if(body("role").equals("buyer"))
@@ -153,7 +165,12 @@ const verificationDecisionValidation = [
     .withMessage("Please give a reason so the user can fix the problem")
     .isLength({ max: 300 })
     .withMessage("Reason is too long (max 300 characters)"),
+  // Farmers: the land size the admin read on the Farmer ID (m²). Optional if the farmer's
+  // declared size is correct; required when approving a farmer who declared none.
+  farmAreaField(body("farmArea").optional({ values: "falsy" })),
 ];
+
+const farmAreaValidation = [farmAreaField()];
 
 const pushTokenValidation = [
   body("token")
@@ -180,5 +197,6 @@ module.exports = {
   adminEraseValidation,
   selfEraseValidation,
   verificationDecisionValidation,
+  farmAreaValidation,
   pushTokenValidation,
 };

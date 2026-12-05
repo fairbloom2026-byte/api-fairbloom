@@ -6,6 +6,7 @@ const escapeRegex = require("../utils/escapeRegex");
 const { processImage } = require("../utils/imageService");
 const { getVwapMap } = require("../utils/priceIndex");
 const { DEFAULT_WINDOW_DAYS } = require("../utils/vwap");
+const { checkLandCap } = require("../utils/landCap");
 
 // Allow-list: only these sort keys are accepted from the query string.
 const SORTS = {
@@ -24,6 +25,14 @@ const shape = (listing) => {
   const o = typeof listing.toObject === "function" ? listing.toObject() : listing;
   return { ...o, imageUrl: imageUrlFor(o.image) };
 };
+
+// Sends the land-cap refusal in one consistent shape the app can show.
+const landCapError = (res, cap) =>
+  res.status(cap.code === "LAND_CAP_EXCEEDED" ? 422 : 403).json({
+    code: cap.code,
+    message: cap.message,
+    landCap: cap,
+  });
 
 // Form fields arrive as strings; an empty price means "no asking price".
 const parsePrice = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
@@ -72,6 +81,20 @@ const createListing = async (req, res) => {
     return res.status(403).json({ message: "Only farmers can attach a photo to a listing" });
   }
 
+  // Land cap: a farmer can't offer more dozens than their land (from the Farmer ID) can grow.
+  if (type === "sell") {
+    try {
+      const cap = await checkLandCap(req.user, {
+        variety: flowerVariety,
+        addDozens: Number(quantity),
+      });
+      if (!cap.ok) return landCapError(res, cap);
+    } catch (capErr) {
+      console.error("[FairBloom] Land cap check error:", capErr.message);
+      return res.status(500).json({ message: "Server error checking your land capacity" });
+    }
+  }
+
   // Validate and shrink the image BEFORE creating anything.
   let processed = null;
   if (req.file) {
@@ -111,16 +134,23 @@ const createListing = async (req, res) => {
 
 /**
  * @route   GET /api/listings
- * @desc    Query: type, flowerVariety, location, status, sort, page, limit
- * @access  Public
+ * @desc    Query: type, flowerVariety, location, status, sort, page, limit.
+ *          mine=true (signed in) limits it to the caller's own listings.
+ * @access  Public (mine=true needs a token)
  */
 const getListings = async (req, res) => {
   try {
     const { type, flowerVariety, location, status = "active", sort = "newest" } = req.query;
     const page = Math.max(Number(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
+    const mine = req.query.mine === "true";
+
+    if (mine && !req.user) {
+      return res.status(401).json({ message: "Sign in to see your own listings" });
+    }
 
     const filter = {};
+    if (mine) filter.postedBy = req.user._id;
     if (type) filter.type = String(type);
     if (location) filter.location = String(location);
     if (status) filter.status = String(status);
@@ -190,10 +220,26 @@ const updateListing = async (req, res) => {
       return res.status(403).json({ message: "Only farmers can attach a photo to a listing" });
     }
 
+    // What this listing used of the farmer's land BEFORE the edit (only active sell listings count).
+    const countsAgainstLand = (l) => l.type === "sell" && l.status === "active";
+    const before = countsAgainstLand(listing) ? listing.quantity : 0;
+
     ["quantity", "pricePerUnit", "description", "status"].forEach((field) => {
       if (req.body[field] === undefined) return;
       listing[field] = field === "pricePerUnit" ? parsePrice(req.body[field]) : req.body[field];
     });
+
+    // Land cap: only check when the edit puts MORE on the market (a higher quantity, or
+    // reopening a fulfilled/cancelled listing). Lowering a quantity is always allowed.
+    const after = countsAgainstLand(listing) ? Number(listing.quantity) : 0;
+    if (after > before) {
+      const cap = await checkLandCap(req.user, {
+        variety: listing.flowerVariety,
+        addDozens: after,
+        excludeListingId: listing._id,
+      });
+      if (!cap.ok) return landCapError(res, cap);
+    }
 
     const oldImage = listing.image;
 

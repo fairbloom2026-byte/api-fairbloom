@@ -1,5 +1,6 @@
 const File = require("../models/File");
 const Conversation = require("../models/Conversation");
+const Transaction = require("../models/Transaction");
 
 // .lean() returns the image as a BSON Binary, so convert it to a Buffer before sending.
 const toBytes = (data) => Buffer.from(data.buffer);
@@ -8,6 +9,7 @@ const toBytes = (data) => Buffer.from(data.buffer);
  * @route   GET /api/files/:id
  * @desc    Chat image: participants of that conversation only.
  *          Verification document: the owner and admins only.
+ *          Proof of transaction: the farmer and buyer of that sale, and admins.
  *          Anyone else gets 404, so file ids can't be probed.
  * @access  Private
  */
@@ -24,6 +26,19 @@ const getFile = async (req, res) => {
     } else if (file.kind === "chat") {
       const convo = await Conversation.findById(file.conversation).select("participants");
       allowed = !!convo && convo.participants.some((p) => String(p) === me);
+    } else if (file.kind === "proof") {
+      const tx =
+        req.user.role === "admin"
+          ? true
+          : await Transaction.exists({
+              "proofs.file": file._id,
+              $or: [
+                { farmer: req.user._id },
+                { buyer: req.user._id },
+                { submittedBy: req.user._id },
+              ],
+            });
+      allowed = !!tx;
     }
     // Listing photos aren't served here; they use the public route below.
 
@@ -35,7 +50,9 @@ const getFile = async (req, res) => {
       "Content-Length": bytes.length,
       "Content-Disposition": "inline",
       // ID photos are never cached; chat images never change, so they can be.
-      "Cache-Control": file.kind === "verification" ? "no-store" : "private, max-age=86400",
+      "Cache-Control": ["verification", "proof"].includes(file.kind)
+        ? "no-store"
+        : "private, max-age=86400",
     });
     res.send(bytes);
   } catch (err) {

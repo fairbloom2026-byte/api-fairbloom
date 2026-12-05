@@ -2,9 +2,11 @@ const { validationResult } = require("express-validator");
 const Conversation = require("../models/Conversation");
 const Deal = require("../models/Deal");
 const User = require("../models/User");
+const Listing = require("../models/Listing");
 const { getIO } = require("../utils/socket");
 const { checkDailyQuota, consumeQuota, createTransaction } = require("../utils/transactionService");
 const { notify } = require("../utils/notify");
+const { checkDealLandCap, remainingAfterSale } = require("../utils/landCap");
 
 const emitDeal = (deal) => {
   const io = getIO();
@@ -16,6 +18,14 @@ const touchConversation = (conversationId, text) =>
   Conversation.updateOne({ _id: conversationId }, { lastMessage: text, lastMessageAt: new Date() });
 
 const describe = (d) => `${d.volume} dz ${d.flowerVariety} @ ₱${d.price}`;
+
+// Sends the land-cap refusal in one consistent shape the app can show.
+const landCapError = (res, cap) =>
+  res.status(cap.code === "LAND_CAP_EXCEEDED" ? 422 : 403).json({
+    code: cap.code,
+    message: cap.message,
+    landCap: cap,
+  });
 
 /**
  * @route   POST /api/conversations/:id/deals
@@ -47,10 +57,17 @@ const proposeDeal = async (req, res) => {
     }
 
     const other = String(farmer._id) === me ? buyer : farmer;
+    const linkedListingId = listingId || conversation.relatedListing || null;
+
+    // Land cap: the farmer can't agree to sell more than their land can grow.
+    // (Checked again when the deal is accepted, since listings may change in between.)
+    const linkedListing = linkedListingId ? await Listing.findById(linkedListingId).lean() : null;
+    const cap = await checkDealLandCap(farmer, { flowerVariety, volume, listing: linkedListing });
+    if (!cap.ok) return landCapError(res, cap);
 
     const deal = await Deal.create({
       conversation: conversation._id,
-      listing: listingId || conversation.relatedListing || null,
+      listing: linkedListingId,
       proposedBy: req.user._id,
       respondent: other._id,
       farmer: farmer._id,
@@ -112,8 +129,12 @@ const getConversationDeals = async (req, res) => {
 /**
  * Accepting is the important step: it turns the deal into ONE transaction.
  *  1. Both parties must be under their daily cap.
- *  2. The deal is claimed atomically (so a double-tap can't create two transactions).
- *  3. The transaction is created through the normal fraud pipeline.
+ *  2. The farmer's land must be able to grow the volume (land cap).
+ *  3. The deal is claimed atomically (so a double-tap can't create two transactions).
+ *  4. The transaction is created through the normal fraud pipeline.
+ *     It starts "pending" with proofStatus "awaiting": it only counts toward the price
+ *     index after a party uploads proof of the sale and an admin approves it.
+ *  5. The dozens sold are taken off the farmer's listing.
  */
 async function acceptDeal(req, res, deal) {
   const [farmer, buyer] = await Promise.all([
@@ -130,6 +151,14 @@ async function acceptDeal(req, res, deal) {
         "You or the other party has reached the daily submission limit. Please try again tomorrow.",
     });
   }
+
+  const listing = deal.listing ? await Listing.findById(deal.listing) : null;
+  const cap = await checkDealLandCap(farmer, {
+    flowerVariety: deal.flowerVariety,
+    volume: deal.volume,
+    listing,
+  });
+  if (!cap.ok) return landCapError(res, cap);
 
   const claimed = await Deal.findOneAndUpdate(
     { _id: deal._id, status: "proposed" },
@@ -163,6 +192,22 @@ async function acceptDeal(req, res, deal) {
   claimed.transaction = result.transaction._id;
   await claimed.save();
 
+  // Take the sold dozens off the farmer's own listing, so they aren't counted twice
+  // (once as "on the market" and once as "sold") against the land cap.
+  if (
+    listing &&
+    listing.type === "sell" &&
+    listing.status === "active" &&
+    String(listing.postedBy) === String(farmer._id) &&
+    listing.flowerVariety === deal.flowerVariety
+  ) {
+    const left = remainingAfterSale(listing.quantity, deal.volume);
+    await Listing.updateOne(
+      { _id: listing._id },
+      left > 0 ? { $set: { quantity: left } } : { $set: { status: "fulfilled" } }
+    );
+  }
+
   consumeQuota(farmer);
   consumeQuota(buyer);
   await Promise.all([farmer.save(), buyer.save()]);
@@ -178,6 +223,17 @@ async function acceptDeal(req, res, deal) {
     deal: deal._id,
     transaction: result.transaction._id,
   });
+
+  if (result.transaction.proofStatus === "awaiting") {
+    notify([deal.farmer, deal.buyer], {
+      type: "proof_needed",
+      title: "Upload proof of this sale",
+      body: `Upload a photo of the payment or receipt for ${describe(deal)}. The sale counts toward the market price once an admin checks it.`,
+      conversation: deal.conversation,
+      deal: deal._id,
+      transaction: result.transaction._id,
+    });
+  }
 
   res.json({ deal: claimed, transaction: result.transaction, priceCheck: result.priceCheck });
 }

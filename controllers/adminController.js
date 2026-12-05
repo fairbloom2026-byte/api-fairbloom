@@ -9,6 +9,7 @@ const { createBackup, serialize, stamp } = require("../utils/backupService");
 const { eraseUser } = require("../utils/eraseService");
 const File = require("../models/File");
 const { notify } = require("../utils/notify");
+const { getCapacitySummary } = require("../utils/landCap");
 
 /**
  * @route   GET /api/admin/users
@@ -73,7 +74,10 @@ const getUser = async (req, res) => {
       transactions[s._id] = s.count;
     });
 
-    res.json({ user, activity: { activeListings, transactions } });
+    // Farmers: how much of their land is used by listings and recent sales.
+    const landCapacity = user.role === "farmer" ? await getCapacitySummary(user) : undefined;
+
+    res.json({ user, activity: { activeListings, transactions }, landCapacity });
   } catch (err) {
     if (err.name === "CastError") return res.status(400).json({ message: "Invalid user id" });
     console.error("[FairBloom] Get user error:", err.message);
@@ -239,7 +243,7 @@ const listVerifications = async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
         .select(
-          "name email phone role farmLocation buyerCategory businessLocation verificationStatus verificationDocument verificationNote verificationReviewedAt createdAt"
+          "name email phone role farmLocation farmAreaDeclared farmArea buyerCategory businessLocation verificationStatus verificationDocument verificationNote verificationReviewedAt createdAt"
         )
         .lean(),
       User.countDocuments(filter),
@@ -259,7 +263,9 @@ const listVerifications = async (req, res) => {
 
 /**
  * @route   PATCH /api/admin/users/:id/verification
- * @desc    Body: { decision: "approve" | "reject", reason? }  (reason required to reject)
+ * @desc    Body: { decision: "approve" | "reject", reason?, farmArea? }  (reason required to reject)
+ *          farmArea (farmers, m²): the land size the admin reads on the Farmer ID. If left out,
+ *          the size the farmer declared at sign-up is confirmed. This sets the listing cap.
  *          Unless KEEP_VERIFICATION_DOCS=true, the document image is deleted once decided.
  * @access  Private (admin only)
  */
@@ -267,7 +273,7 @@ const reviewVerification = async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
-  const { decision, reason } = req.body;
+  const { decision, reason, farmArea } = req.body;
 
   try {
     const user = await User.findById(req.params.id);
@@ -285,6 +291,20 @@ const reviewVerification = async (req, res) => {
       return res
         .status(400)
         .json({ message: "No document on file. Ask the user to upload one first." });
+    }
+
+    // Land cap: a farmer is only approved together with a confirmed farm size.
+    if (approved && user.role === "farmer") {
+      const confirmed = farmArea || user.farmAreaDeclared;
+      if (!(confirmed > 0)) {
+        return res.status(400).json({
+          message:
+            "Enter the land size shown on the Farmer ID (farmArea, in m²) before approving this farmer.",
+        });
+      }
+      user.farmArea = confirmed;
+      user.farmAreaVerifiedAt = new Date();
+      user.farmAreaVerifiedBy = req.user._id;
     }
 
     user.verificationStatus = approved ? "approved" : "rejected";
@@ -317,6 +337,49 @@ const reviewVerification = async (req, res) => {
   }
 };
 
+/**
+ * @route   PATCH /api/admin/users/:id/farm-area
+ * @desc    Body: { farmArea } in m². Sets or corrects a farmer's verified land size, e.g. for
+ *          farmers approved before the land cap existed. Existing listings are kept, but the
+ *          farmer can't add more until they are back under the new cap.
+ * @access  Private (admin only)
+ */
+const setFarmArea = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: "User not found" });
+    if (user.role !== "farmer") {
+      return res.status(400).json({ message: "Only farmer accounts have a farm area" });
+    }
+
+    const previous = user.farmArea;
+    user.farmArea = req.body.farmArea;
+    user.farmAreaVerifiedAt = new Date();
+    user.farmAreaVerifiedBy = req.user._id;
+    await user.save();
+
+    notify(user._id, {
+      type: "farm_area_updated",
+      title: "Farm size updated",
+      body: `Your recorded farm size is now ${user.farmArea.toLocaleString("en-US")} m². This sets how many dozens you can list.`,
+      subject: user._id,
+    });
+
+    res.json({
+      user,
+      previousFarmArea: previous,
+      landCapacity: await getCapacitySummary(user),
+    });
+  } catch (err) {
+    if (err.name === "CastError") return res.status(400).json({ message: "Invalid user id" });
+    console.error("[FairBloom] Set farm area error:", err.message);
+    res.status(500).json({ message: "Server error updating farm area" });
+  }
+};
+
 module.exports = {
   listUsers,
   getUser,
@@ -325,4 +388,5 @@ module.exports = {
   eraseUserByAdmin,
   listVerifications,
   reviewVerification,
+  setFarmArea,
 };
