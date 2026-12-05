@@ -7,6 +7,7 @@ const mongoose = require("mongoose");
 const File = require("../models/File");
 const { processImage } = require("../utils/imageService");
 const { notifyAdmins } = require("../utils/notify");
+const { getCapacitySummary } = require("../utils/landCap");
 
 const publicUser = (user) => ({
   id: user._id,
@@ -15,6 +16,7 @@ const publicUser = (user) => ({
   phone: user.phone,
   role: user.role,
   farmLocation: user.farmLocation,
+  farmArea: user.role === "farmer" ? user.farmArea : undefined,
   buyerCategory: user.buyerCategory,
   businessLocation: user.businessLocation,
 });
@@ -123,7 +125,7 @@ const eraseMyAccount = async (req, res) => {
 /**
  * @route   POST /api/users/me/verification-document   (multipart, field 'document')
  * @desc    Upload a new Farmer ID / Business Permit photo, e.g. after a rejection.
- *          Puts the account back in the review queue.
+ *          Farmers may also send a corrected `farmArea` (m²). Puts the account back in the review queue.
  * @access  Private (farmer, buyer)
  */
 const submitVerificationDocument = async (req, res) => {
@@ -138,6 +140,16 @@ const submitVerificationDocument = async (req, res) => {
     const user = await User.findById(req.user._id);
     if (user.verificationStatus === "approved") {
       return res.status(409).json({ message: "Your account is already verified" });
+    }
+
+    let newFarmArea = null;
+    if (user.role === "farmer" && req.body.farmArea !== undefined && req.body.farmArea !== "") {
+      newFarmArea = Number(req.body.farmArea);
+      if (!(newFarmArea > 0 && newFarmArea <= 1000000)) {
+        return res
+          .status(400)
+          .json({ message: "farmArea must be your land size in m² (1 hectare = 10,000 m²)" });
+      }
     }
 
     let processed;
@@ -156,6 +168,7 @@ const submitVerificationDocument = async (req, res) => {
     user.verificationNote = undefined;
     user.verificationReviewedAt = undefined;
     user.verificationReviewedBy = undefined;
+    if (newFarmArea) user.farmAreaDeclared = newFarmArea;
     try {
       await user.save();
     } catch (saveErr) {
@@ -181,4 +194,32 @@ const submitVerificationDocument = async (req, res) => {
   }
 };
 
-module.exports = { updateProfile, changePassword, eraseMyAccount, submitVerificationDocument };
+/**
+ * @route   GET /api/users/me/capacity
+ * @desc    How many more dozens of each variety the farmer can still list this harvest cycle,
+ *          based on the verified land size from their Farmer ID.
+ * @access  Private (farmer)
+ */
+const getMyCapacity = async (req, res) => {
+  try {
+    const summary = await getCapacitySummary(req.user);
+    res.json({
+      ...summary,
+      farmAreaVerified: Boolean(req.user.farmArea),
+      message: req.user.farmArea
+        ? undefined
+        : "Your farm size hasn't been confirmed by an administrator yet, so you can't list flowers for sale yet.",
+    });
+  } catch (err) {
+    console.error("[FairBloom] Get capacity error:", err.message);
+    res.status(500).json({ message: "Server error fetching your land capacity" });
+  }
+};
+
+module.exports = {
+  updateProfile,
+  changePassword,
+  eraseMyAccount,
+  submitVerificationDocument,
+  getMyCapacity,
+};

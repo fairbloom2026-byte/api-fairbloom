@@ -16,6 +16,14 @@ const userSchema = new mongoose.Schema(
       enum: ["Beckel", "Bahong", "Ambiong", "Bineng", "Tublay", "Sablan", null],
       default: null,
     },
+    // Land size from the Farmer ID, in square metres (1 hectare = 10,000 m²).
+    // farmAreaDeclared: what the farmer typed when signing up (not trusted on its own).
+    // farmArea: the size an admin confirmed against the Farmer ID. Only this one sets the
+    //           listing cap (utils/landCap.js), and farmers can't edit it themselves.
+    farmAreaDeclared: { type: Number, min: 0, default: null },
+    farmArea: { type: Number, min: 0, default: null },
+    farmAreaVerifiedAt: { type: Date },
+    farmAreaVerifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
 
     // Buyer-specific
     buyerCategory: {

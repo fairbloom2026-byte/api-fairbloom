@@ -46,6 +46,8 @@ const publicUser = (user) => ({
   email: user.email,
   role: user.role,
   farmLocation: user.farmLocation,
+  farmArea: user.role === "farmer" ? user.farmArea : undefined,
+  farmAreaDeclared: user.role === "farmer" ? user.farmAreaDeclared : undefined,
   buyerCategory: user.buyerCategory,
   businessLocation: user.businessLocation,
   verificationStatus: user.role === "admin" ? "approved" : user.verificationStatus,
@@ -56,7 +58,9 @@ const publicUser = (user) => ({
 /**
  * @route   POST /api/auth/register   (multipart/form-data)
  * @desc    Fields as before, plus a `document` image: Farmer ID (farmers) or
- *          Business Permit (buyers). Creates an UNVERIFIED account and emails a code.
+ *          Business Permit (buyers). Farmers also send `farmArea`: the land size on
+ *          their Farmer ID in square metres (an admin confirms it when approving).
+ *          Creates an UNVERIFIED account and emails a code.
  * @access  Public
  */
 const register = async (req, res) => {
@@ -65,8 +69,17 @@ const register = async (req, res) => {
     return res.status(400).json({ errors: errors.array() });
   }
 
-  const { name, email, phone, password, role, farmLocation, buyerCategory, businessLocation } =
-    req.body;
+  const {
+    name,
+    email,
+    phone,
+    password,
+    role,
+    farmLocation,
+    farmArea,
+    buyerCategory,
+    businessLocation,
+  } = req.body;
 
   if (!req.file) {
     const what = role === "farmer" ? "Farmer ID" : "Business Permit";
@@ -107,6 +120,11 @@ const register = async (req, res) => {
     user.password = password;
     user.role = role;
     user.farmLocation = role === "farmer" ? farmLocation : null;
+    // Declared only. The cap uses `farmArea`, which an admin sets after checking the Farmer ID.
+    user.farmAreaDeclared = role === "farmer" ? Number(farmArea) : null;
+    user.farmArea = null;
+    user.farmAreaVerifiedAt = undefined;
+    user.farmAreaVerifiedBy = undefined;
     user.buyerCategory = role === "buyer" ? buyerCategory : null;
     user.businessLocation = role === "buyer" ? businessLocation : null;
 

@@ -1,11 +1,18 @@
 // backend/utils/transactionService.js
+// backend/utils/transactionService.js
 const Transaction = require("../models/Transaction");
 const { getVwap } = require("./priceIndex");
 const { DEFAULT_WINDOW_DAYS } = require("./vwap");
 const { validatePrice } = require("./priceValidation");
 const { notify, notifyAdmins } = require("./notify");
+const { validatePrice } = require("./priceValidation");
+const { notify, notifyAdmins } = require("./notify");
 
 const dailyLimit = () => Number(process.env.MAX_DAILY_SUBMISSIONS) || 10;
+
+// Proof of transaction is on unless REQUIRE_TRANSACTION_PROOF=false.
+const proofRequired = () => process.env.REQUIRE_TRANSACTION_PROOF !== "false";
+const proofDeadlineDays = () => Number(process.env.PROOF_DEADLINE_DAYS) || 7;
 
 // "Same day" is judged in Philippine time, so the cap resets at midnight
 // in Manila even if the server runs in UTC.
@@ -36,6 +43,7 @@ const describeReasons = (reasons) => reasons.map((r) => REASON_TEXT[r] || r).joi
  * Layer 3 + save. The price is checked with the adaptive validator
  * (weighted median + MAD, cold-start rule, repeated-pair rule).
  * Flagged deals are saved as "pending" and stay out of the index.
+ * Deals also stay "pending" until proof of the sale is uploaded and approved (proofStatus).
  * The VWAP is still computed and returned as the published reference.
  */
 async function createTransaction({
@@ -56,7 +64,8 @@ async function createTransaction({
   const currentVWAP = vwapRow ? vwapRow.vwap : null;
 
   const flaggedForReview = check.flagged;
-  const status = flaggedForReview ? "pending" : "approved";
+  const needsProof = source === "deal" && proofRequired();
+  const status = flaggedForReview || needsProof ? "pending" : "approved";
 
   const transaction = await Transaction.create({
     submittedBy,
@@ -69,12 +78,17 @@ async function createTransaction({
     farmer,
     buyer,
     deviationPercent: check.deviationPercent, // distance from the robust median
+    deviationPercent: check.deviationPercent, // distance from the robust median
     flaggedForReview,
-    flagReason: check.reasons.join(",") || null, // add this field to the Transaction schema
+    flagReason: check.reasons.join(",") || null,
     status,
+    proofStatus: needsProof ? "awaiting" : "not_required",
+    proofDueAt: needsProof ? new Date(Date.now() + proofDeadlineDays() * 86400000) : null,
   });
 
-  if (flaggedForReview) {
+  // With proof required the parties already get a "upload proof" notice and admins are told
+  // when proof arrives, so these "held" messages are only sent when proof isn't required.
+  if (flaggedForReview && !needsProof) {
     const why = describeReasons(check.reasons);
     const detail =
       check.deviationPercent !== null
@@ -85,6 +99,7 @@ async function createTransaction({
       type: "transaction_flagged",
       title: "Transaction needs review",
       body: `${flowerVariety} at ₱${price}: ${why}. ${detail}.`,
+      body: `${flowerVariety} at ₱${price}: ${why}. ${detail}.`,
       transaction: transaction._id,
     });
 
@@ -92,6 +107,7 @@ async function createTransaction({
     notify(parties, {
       type: "transaction_held",
       title: "Price under review",
+      body: `Your ${flowerVariety} sale was held for admin review before it counts toward the price index.`,
       body: `Your ${flowerVariety} sale was held for admin review before it counts toward the price index.`,
       transaction: transaction._id,
     });
@@ -104,6 +120,7 @@ async function createTransaction({
       deviationPercent: check.deviationPercent,
       threshold: check.band, // now the adaptive band, not a fixed number
       flagged: flaggedForReview,
+      proofRequired: needsProof,
       reasons: check.reasons,
       median: check.median,
       sampleSize: check.sampleSize,
@@ -112,4 +129,4 @@ async function createTransaction({
   };
 }
 
-module.exports = { checkDailyQuota, consumeQuota, dailyLimit, createTransaction };
+module.exports = { checkDailyQuota, consumeQuota, dailyLimit, createTransaction, proofRequired };

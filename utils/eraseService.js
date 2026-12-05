@@ -19,6 +19,8 @@ const { disconnectUser } = require("./socket");
  *  Transactions   : "anonymize" keeps price/volume/variety/date but removes every
  *                   link to the person, so the price index is unchanged.
  *                   "delete" removes them entirely, so the index changes.
+ *                   Either way, proof-of-transaction photos on those sales are deleted
+ *                   (they often show names and account numbers).
  *
  * Safe to run twice: if it was interrupted, running it again finishes the job.
  */
@@ -57,6 +59,11 @@ async function eraseUser(userId, { transactions, source = "admin", skipLedger = 
   const report = {};
   let deletedTxIds = [];
 
+  const proofFileIds = (await Transaction.find(involved).select("proofs.file").lean()).flatMap(
+    (t) => (t.proofs || []).map((p) => p.file)
+  );
+  report.proofFilesDeleted = (await File.deleteMany({ _id: { $in: proofFileIds } })).deletedCount;
+
   // 3. Transactions
   if (transactions === "delete") {
     deletedTxIds = (await Transaction.find(involved).select("_id").lean()).map((t) => t._id);
@@ -67,6 +74,11 @@ async function eraseUser(userId, { transactions, source = "admin", skipLedger = 
     await Transaction.updateMany({ farmer: userId }, { $set: { farmer: null } });
     await Transaction.updateMany({ buyer: userId }, { $set: { buyer: null } });
     await Transaction.updateMany({ deal: { $in: dealIds } }, { $set: { deal: null } });
+    // Keep the proof status (so the record still shows it was proven) but drop the photos.
+    await Transaction.updateMany(
+      { "proofs.file": { $in: proofFileIds } },
+      { $set: { proofs: [] } }
+    );
   }
 
   // 4. Files, notifications and push tokens

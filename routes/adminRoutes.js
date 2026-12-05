@@ -9,11 +9,13 @@ const {
   eraseUserByAdmin,
   listVerifications,
   reviewVerification,
+  setFarmArea,
 } = require("../controllers/adminController");
 const {
   userStatusValidation,
   adminEraseValidation,
   verificationDecisionValidation,
+  farmAreaValidation,
 } = require("../middleware/validators");
 const { protect, authorize } = require("../middleware/auth");
 
@@ -27,6 +29,7 @@ router.post("/users/:id/erase", adminEraseValidation, eraseUserByAdmin);
 
 router.get("/verifications", listVerifications);
 router.patch("/users/:id/verification", verificationDecisionValidation, reviewVerification);
+router.patch("/users/:id/farm-area", farmAreaValidation, setFarmArea);
 
 router.get("/backup", downloadBackup);
 
