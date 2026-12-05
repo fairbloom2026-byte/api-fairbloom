@@ -1,7 +1,10 @@
 // backend/utils/transactionService.js
+// backend/utils/transactionService.js
 const Transaction = require("../models/Transaction");
 const { getVwap } = require("./priceIndex");
 const { DEFAULT_WINDOW_DAYS } = require("./vwap");
+const { validatePrice } = require("./priceValidation");
+const { notify, notifyAdmins } = require("./notify");
 const { validatePrice } = require("./priceValidation");
 const { notify, notifyAdmins } = require("./notify");
 
@@ -75,6 +78,7 @@ async function createTransaction({
     farmer,
     buyer,
     deviationPercent: check.deviationPercent, // distance from the robust median
+    deviationPercent: check.deviationPercent, // distance from the robust median
     flaggedForReview,
     flagReason: check.reasons.join(",") || null,
     status,
@@ -95,6 +99,7 @@ async function createTransaction({
       type: "transaction_flagged",
       title: "Transaction needs review",
       body: `${flowerVariety} at ₱${price}: ${why}. ${detail}.`,
+      body: `${flowerVariety} at ₱${price}: ${why}. ${detail}.`,
       transaction: transaction._id,
     });
 
@@ -102,6 +107,7 @@ async function createTransaction({
     notify(parties, {
       type: "transaction_held",
       title: "Price under review",
+      body: `Your ${flowerVariety} sale was held for admin review before it counts toward the price index.`,
       body: `Your ${flowerVariety} sale was held for admin review before it counts toward the price index.`,
       transaction: transaction._id,
     });
